@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+logs/
+output_videos/
+posted_log.json

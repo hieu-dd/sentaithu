@@ -3,20 +3,20 @@
 import argparse
 import csv
 import json
+import os
 import random
 import re
+import shutil
+import signal
+import sys
 import time
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote_plus
 from playwright.sync_api import sync_playwright, Page, TimeoutError as PlaywrightTimeout
 
-BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "config.json"
-
-
-def load_config() -> dict:
-    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+from settings import BASE_DIR, load_config
 
 
 def load_posted_log(path: Path) -> dict:
@@ -34,49 +34,89 @@ def load_csv_posts(csv_path: Path) -> list[dict]:
         return list(csv.DictReader(f))
 
 
-def load_group_templates(md_path: Path) -> list[str]:
-    """Trích xuất 10 mẫu bài đăng từ file markdown."""
+AI_METADATA_MARKERS = (
+    b"c2pa",
+    b"contentcredentials",
+    b"trainedalgorithmicmedia",
+    b"compositewithtrainedalgorithmicmedia",
+    b"generative ai",
+    b"synthid",
+)
+
+
+def _normalize_vi(text: str) -> str:
+    lowered = text.lower().replace("đ", "d")
+    decomposed = unicodedata.normalize("NFD", lowered)
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+
+
+def _has_ai_metadata(path: Path) -> bool:
+    try:
+        raw = path.read_bytes().lower()
+    except OSError:
+        return False
+    return any(marker in raw for marker in AI_METADATA_MARKERS)
+
+
+def list_clean_images(assets_dir: Path) -> list[Path]:
+    """Liệt kê ảnh sạch (không có metadata C2PA/AI) trong thư mục assets."""
+    candidates = sorted(
+        p for p in assets_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}
+    )
+    return [p for p in candidates if not _has_ai_metadata(p)]
+
+
+def load_group_templates(md_path: Path) -> list[dict]:
+    """Trích xuất danh sách mẫu bài đăng (kèm phân loại [category] nếu có) từ file markdown."""
     text = md_path.read_text(encoding="utf-8")
-    blocks = re.split(r"### Mẫu \d+.*?\n", text)[1:]
+    matches = list(re.finditer(r"^### Mẫu (\d+)(?:\s*\[([^\]]+)\])?.*$", text, flags=re.MULTILINE))
     templates = []
-    for block in blocks:
+    for i, m in enumerate(matches):
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        block = text[start:end]
         lines = [line.lstrip("> ").rstrip() for line in block.strip().splitlines() if line.strip().startswith(">")]
         if lines:
-            templates.append("\n".join(lines))
+            templates.append({
+                "id": int(m.group(1)),
+                "category": (m.group(2) or "general").strip().lower(),
+                "text": "\n".join(lines),
+            })
     return templates
 
 
 def pick_media_for_post(row: dict, config: dict) -> tuple[Path | None, Path | None]:
-    """Chọn ảnh và video phù hợp cho bài đăng."""
+    """Chọn ảnh sạch (tránh ảnh có metadata AI) và video phù hợp cho bài đăng."""
     assets_dir = Path(config["assets_dir"])
     videos_dir = Path(config["output_videos_dir"])
-    hint = (row.get("Goi_Y_Anh_Video") or "").lower()
+    hint = _normalize_vi(row.get("Goi_Y_Anh_Video") or "")
 
-    lifestyle_imgs = sorted(assets_dir.glob("*.jpg"))
+    clean_imgs = list_clean_images(assets_dir)
+    clean_by_name = {p.name.lower(): p for p in clean_imgs}
+
     keyword_map = [
-        ("xong_hoi_thao_duoc.jpg", "xong_hoi_thao_duoc.jpg"),
-        ("phong_vip_doi.jpg", "phong_vip_doi.jpg"),
-        ("massage_bam_huyet.jpg", "massage_bam_huyet.jpg"),
-        ("an_nhe_chao_duong_sinh.jpg", "an_nhe_chao_duong_sinh.jpg"),
-        ("the_qua_tang_hoa_sen.jpg", "the_qua_tang_hoa_sen.jpg"),
-        ("vip", "phong_vip_doi.jpg"),
-        ("xông", "xong_hoi_thao_duoc.jpg"),
-        ("thẻ", "the_qua_tang_hoa_sen.jpg"),
-        ("quà", "the_qua_tang_hoa_sen.jpg"),
-        ("cháo", "an_nhe_chao_duong_sinh.jpg"),
-        ("ăn nhẹ", "an_nhe_chao_duong_sinh.jpg"),
-        ("bấm huyệt", "massage_bam_huyet.jpg"),
-        ("massage", "massage_bam_huyet.jpg"),
-        ("taithu2", "TaiThu2.png"),
-        ("taithu1", "TaiThu1.png"),
+        ("sen_tai_thu_smart_city.jpg", "sen_tai_thu_smart_city.jpg"),
+        ("sen_tai_thu_phong_xong.jpg", "sen_tai_thu_phong_xong.jpg"),
+        ("sen_tai_thu_massage_doi.jpg", "sen_tai_thu_massage_doi.jpg"),
+        ("sen_tai_thu_sanh_le_tan.jpg", "sen_tai_thu_sanh_le_tan.jpg"),
+        ("smart city", "sen_tai_thu_smart_city.jpg"),
+        ("tay mo", "sen_tai_thu_smart_city.jpg"),
+        ("xong", "sen_tai_thu_phong_xong.jpg"),
+        ("vip", "sen_tai_thu_massage_doi.jpg"),
+        ("doi", "sen_tai_thu_massage_doi.jpg"),
+        ("massage", "sen_tai_thu_massage_doi.jpg"),
+        ("bam huyet", "sen_tai_thu_massage_doi.jpg"),
     ]
     img = None
     for key, filename in keyword_map:
-        if key in hint and (assets_dir / filename).exists():
-            img = assets_dir / filename
+        if key in hint and filename.lower() in clean_by_name:
+            img = clean_by_name[filename.lower()]
             break
     if img is None:
-        pool = lifestyle_imgs or (sorted(assets_dir.glob("*.png")) + sorted(assets_dir.glob("*.jpg")))
+        pool = [p for p in clean_imgs if p.name != "sen_tai_thu_smart_city.jpg"] or clean_imgs
+        if not pool:
+            pool = sorted(assets_dir.glob("*.jpg")) + sorted(assets_dir.glob("*.png"))
         if pool:
             idx = (int(row.get("Ngay", 1)) - 1) % len(pool)
             img = pool[idx]
@@ -97,17 +137,67 @@ def save_screenshot(page: Page, logs_dir: Path, name: str) -> str:
     return str(out)
 
 
+def _find_system_browser_channel() -> str | None:
+    """Tìm Chrome hoặc Edge đã cài sẵn trên máy để không cần tải Chromium khi mạng chặn."""
+    candidates = [
+        ("chrome", [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            shutil.which("google-chrome"),
+            shutil.which("google-chrome-stable"),
+            str(Path(os.environ.get("PROGRAMFILES", "C:/Program Files")) / "Google/Chrome/Application/chrome.exe"),
+            str(Path(os.environ.get("PROGRAMFILES(X86)", "C:/Program Files (x86)")) / "Google/Chrome/Application/chrome.exe"),
+            str(Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe"),
+        ]),
+        ("msedge", [
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            shutil.which("microsoft-edge"),
+            shutil.which("microsoft-edge-stable"),
+            str(Path(os.environ.get("PROGRAMFILES(X86)", "C:/Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe"),
+            str(Path(os.environ.get("PROGRAMFILES", "C:/Program Files")) / "Microsoft/Edge/Application/msedge.exe"),
+        ]),
+    ]
+    for channel, paths in candidates:
+        if any(path and Path(path).exists() for path in paths):
+            return channel
+    return None
+
+
+def _launch_browser_context(p, profile_dir: Path, config: dict, headless: bool):
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    kwargs = {
+        "headless": headless,
+        "chromium_sandbox": True,
+        "ignore_default_args": ["--enable-automation"],
+        "no_viewport": True,
+        "args": ["--window-size=1280,860"],
+    }
+    channel = config.get("browser_channel")
+    if not channel and not Path(p.chromium.executable_path).exists():
+        channel = _find_system_browser_channel()
+    if channel:
+        kwargs["channel"] = channel
+    try:
+        return p.chromium.launch_persistent_context(str(profile_dir), **kwargs)
+    except Exception:
+        if not sys.platform.startswith("linux"):
+            raise
+        kwargs["chromium_sandbox"] = False
+        return p.chromium.launch_persistent_context(str(profile_dir), **kwargs)
+
+
 def run_login(config: dict) -> None:
     """Mở trình duyệt thật để người dùng đăng nhập Facebook, TikTok, Threads 1 lần."""
     profile_dir = Path(config["profile_dir"])
-    profile_dir.mkdir(parents=True, exist_ok=True)
+    stop = False
+
+    def _handle_stop(signum, frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _handle_stop)
     print("Đang mở trình duyệt để bạn đăng nhập. Hãy đăng nhập xong rồi đóng cửa sổ trình duyệt.")
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            str(profile_dir),
-            headless=False,
-            viewport={"width": 1280, "height": 860},
-        )
+        ctx = _launch_browser_context(p, profile_dir, config, headless=False)
         urls = [
             "https://www.facebook.com/",
             "https://www.tiktok.com/tiktokstudio/upload",
@@ -117,11 +207,15 @@ def run_login(config: dict) -> None:
             page = ctx.pages[0] if i == 0 and ctx.pages else ctx.new_page()
             page.goto(url, wait_until="domcontentloaded")
         print("Chờ bạn hoàn tất đăng nhập và đóng trình duyệt...")
-        while ctx.pages:
+        while not stop and ctx.pages:
             try:
-                ctx.pages[0].wait_for_timeout(1000)
+                ctx.pages[0].wait_for_timeout(500)
             except Exception:
                 break
+        try:
+            ctx.close()
+        except Exception:
+            pass
 
 
 def post_to_facebook(page: Page, target_url: str, caption: str, media_path: Path | None, dry_run: bool, logs_dir: Path, tag: str) -> dict:
@@ -194,7 +288,7 @@ def post_to_tiktok(page: Page, caption: str, video_path: Path | None, dry_run: b
     caption_box = page.locator("div[contenteditable='true']").first
     if caption_box.count() > 0:
         caption_box.click()
-        page.keyboard.press("Control+A")
+        page.keyboard.press("Meta+A" if sys.platform == "darwin" else "Control+A")
         caption_box.fill(caption[:2000])
         page.wait_for_timeout(1500)
 
@@ -274,11 +368,7 @@ def post_next_scheduled(config: dict, force_dry_run: bool | None = None) -> dict
     results = {"day": day_num, "dry_run": dry_run, "channels": {}}
 
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            str(profile_dir),
-            headless=config.get("headless", False),
-            viewport={"width": 1280, "height": 860},
-        )
+        ctx = _launch_browser_context(p, profile_dir, config, headless=config.get("headless", False))
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
         if config.get("enable_facebook_page") and config.get("facebook_page_url"):
@@ -312,12 +402,106 @@ def post_next_scheduled(config: dict, force_dry_run: bool | None = None) -> dict
 
 GROUP_SEARCH_KEYWORDS = [
     "voucher spa massage ha noi",
+    "thanh ly voucher spa ha noi",
+    "mua ban voucher ha noi",
     "sen tai thu",
+    "massage tri lieu ha noi",
     "cu dan vinhomes smart city tay mo",
     "cho cu dan long bien nguyen son",
     "cho cu dan dong da thai thinh",
     "cho cu dan cau giay pham van dong",
+    "cho cu dan ba dinh van cao",
+    "cho cu dan tay ho lac long quan",
+    "cho cu dan hoan kiem hai ba trung",
+    "cho cu dan times city minh khai",
+    "cho cu dan thanh xuan royal city",
+    "cho cu dan ha dong my dinh",
 ]
+
+EXCLUDED_GROUP_TERMS = (
+    "tai nghe",
+    "sennheiser",
+    "hoa sen",
+    "hoa sung",
+    "sen da",
+    "sen voi",
+    "sen tam",
+    "sen cay",
+    "giay cau long",
+    "can cau",
+    "tuyen nhan vien",
+    "chuyen nhuong",
+    "cho thue can ho",
+    "mua ban nha dat",
+    "tu lanh",
+    "may giat",
+    "sofa",
+    "xe dap",
+    "bac giang",
+    "long son",
+    "do spa",
+    "ghe massage",
+    "shopee",
+    "antigravity",
+    "iphone",
+)
+
+
+def _is_relevant_group_name(name: str) -> bool:
+    norm = _normalize_vi(name)
+    return not any(term in norm for term in EXCLUDED_GROUP_TERMS)
+
+
+def _load_found_group_names() -> dict[str, str]:
+    found_path = BASE_DIR / "found_groups.json"
+    if not found_path.exists():
+        return {}
+    try:
+        items = json.loads(found_path.read_text(encoding="utf-8"))
+        return {g["url"]: g.get("name", "") for g in items if isinstance(g, dict) and g.get("url")}
+    except Exception:
+        return {}
+
+
+def classify_group(url: str, name: str = "") -> str:
+    """Phân loại nhóm để chọn đúng bộ kịch bản và ảnh phù hợp."""
+    norm = _normalize_vi(f"{name} {url}")
+    if any(k in norm for k in ("voucher", "vocher", "coupon", "thanh ly ve", "thanh ly sen tai thu", "san sale")):
+        return "voucher"
+    if any(k in norm for k in ("massage", "tri lieu", "huong sen", "di an, di choi", "di choi")):
+        return "massage"
+    if any(k in norm for k in ("smart city", "smartcity", "tay mo", "vinsmart")):
+        return "cudan_smartcity"
+    if any(k in norm for k in ("pham van dong", "cau giay", "the nine", "nghia do", "nghia tan", "dich vong", "ngoai giao doan", "ecohome", "tay ho", "pham hung", "my dinh", "cau dien", "phu dien", "phuc dien", "van cao", "ba dinh", "flc", "gardenia", "giao luu")):
+        return "cudan_phamvandong"
+    if any(k in norm for k in ("thai thinh", "thai ha", "yen lang", "dong da")):
+        return "cudan_thaithinh"
+    if any(k in norm for k in ("long bien", "nguyen son", "khai son", "ngoc thuy", "thach ban", "thach cau", "bat khoi", "gia lam", "thuong thanh")):
+        return "cudan_longbien"
+    return "cudan_chung"
+
+
+def pick_group_template(templates: list[dict], category: str, recent_ids: list[int]) -> dict:
+    pool = [t for t in templates if t["category"] == category]
+    if not pool and category.startswith("cudan_"):
+        pool = [t for t in templates if t["category"] == "cudan_chung"]
+    if not pool:
+        pool = templates
+    fresh = [t for t in pool if t["id"] not in recent_ids]
+    return random.choice(fresh or pool)
+
+
+def pick_group_image(category: str, clean_imgs: list[Path], idx: int) -> Path | None:
+    if not clean_imgs:
+        return None
+    by_name = {p.name: p for p in clean_imgs}
+    if category == "cudan_smartcity" and "sen_tai_thu_smart_city.jpg" in by_name:
+        pool = [by_name["sen_tai_thu_smart_city.jpg"]] + [
+            p for p in clean_imgs if p.name != "sen_tai_thu_smart_city.jpg"
+        ]
+    else:
+        pool = [p for p in clean_imgs if p.name != "sen_tai_thu_smart_city.jpg"] or clean_imgs
+    return pool[idx % len(pool)]
 
 
 def _extract_groups_from_page(page: Page, source_label: str) -> list[dict]:
@@ -359,11 +543,7 @@ def find_facebook_groups(config: dict) -> dict:
 
     all_groups: dict[str, dict] = {}
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            str(profile_dir),
-            headless=config.get("headless", False),
-            viewport={"width": 1280, "height": 860},
-        )
+        ctx = _launch_browser_context(p, profile_dir, config, headless=config.get("headless", False))
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
         # 1. Quét các nhóm bạn đã tham gia sẵn
@@ -375,14 +555,15 @@ def find_facebook_groups(config: dict) -> dict:
         except Exception as e:
             print("Lỗi quét nhóm đã tham gia:", e)
 
-        # 2. Tìm thêm nhóm theo từ khóa khu vực & voucher
+        # 2. Tìm thêm nhóm theo từ khóa khu vực & voucher (lọc bỏ nhóm lạc chủ đề)
         for kw in GROUP_SEARCH_KEYWORDS:
             try:
                 url = f"https://www.facebook.com/search/groups/?q={quote_plus(kw)}"
                 page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 page.wait_for_timeout(3500)
                 for g in _extract_groups_from_page(page, f"Tìm: {kw}"):
-                    all_groups.setdefault(g["url"], g)
+                    if _is_relevant_group_name(g["name"]):
+                        all_groups.setdefault(g["url"], g)
             except Exception as e:
                 print(f"Lỗi tìm nhóm '{kw}':", e)
 
@@ -400,46 +581,93 @@ def post_facebook_groups(config: dict, force_dry_run: bool | None = None) -> dic
         return {"ok": False, "error": "Chưa cấu hình facebook_group_urls trong config.json"}
 
     templates = load_group_templates(Path(config["groups_md_path"]))
+    if not templates:
+        return {"ok": False, "error": "Không tìm thấy mẫu bài nào trong groups_md_path"}
+
     assets_dir = Path(config["assets_dir"])
-    images = sorted(assets_dir.glob("*.jpg"))
-    if not images:
-        images = [p for p in [assets_dir / "TaiThu1.png", assets_dir / "TaiThu2.png"] if p.exists()]
-    random.shuffle(images)
-    max_groups = int(config.get("max_groups_per_run", 3))
+    clean_imgs = list_clean_images(assets_dir)
+    if not clean_imgs:
+        clean_imgs = sorted(assets_dir.glob("*.jpg")) + sorted(assets_dir.glob("*.png"))
+
+    max_per_day = int(config.get("max_groups_per_day", config.get("max_groups_per_run", 2)))
+    max_per_run = int(config.get("max_groups_per_run", max_per_day))
 
     log_path = Path(config["posted_log_path"])
     posted_log = load_posted_log(log_path)
+    today_key = datetime.now().strftime("%Y-%m-%d")
+    daily_counts = posted_log.setdefault("group_daily_counts", {})
+    today_count = int(daily_counts.get(today_key, 0))
+
+    if not dry_run and today_count >= max_per_day:
+        return {
+            "ok": True,
+            "dry_run": False,
+            "today_count": today_count,
+            "max_per_day": max_per_day,
+            "message": f"Hôm nay đã đăng đủ {today_count}/{max_per_day} nhóm.",
+            "groups": [],
+        }
+
+    remaining_today = max_per_run if dry_run else max(0, max_per_day - today_count)
+    target_posts = min(max_per_run, remaining_today, len(group_urls))
+    max_attempts = min(len(group_urls), max(target_posts * 4, 6))
+
     cursor = int(posted_log.get("group_cursor", 0)) % len(group_urls)
-    selected_groups = [group_urls[(cursor + i) % len(group_urls)] for i in range(min(max_groups, len(group_urls)))]
+    recent_ids = list(posted_log.get("recent_group_template_ids", []))[-6:]
+    group_names = _load_found_group_names()
 
     profile_dir = Path(config["profile_dir"])
     logs_dir = Path(config["logs_dir"])
-    results = {"dry_run": dry_run, "groups": []}
+    results = {
+        "dry_run": dry_run,
+        "target_posts": target_posts,
+        "posted_count": 0,
+        "today_count": today_count,
+        "max_per_day": max_per_day,
+        "groups": [],
+    }
 
+    attempts = 0
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            str(profile_dir),
-            headless=config.get("headless", False),
-            viewport={"width": 1280, "height": 860},
-        )
+        ctx = _launch_browser_context(p, profile_dir, config, headless=config.get("headless", False))
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
-        for idx, g_url in enumerate(selected_groups):
-            tpl = random.choice(templates)
-            img = images[idx % len(images)] if images else None
+        while attempts < max_attempts and results["posted_count"] < target_posts:
+            g_url = group_urls[(cursor + attempts) % len(group_urls)]
+            attempts += 1
+            category = classify_group(g_url, group_names.get(g_url, ""))
+            tpl = pick_group_template(templates, category, recent_ids)
+            img = pick_group_image(category, clean_imgs, cursor + attempts - 1)
             try:
-                res = post_to_facebook(page, g_url, tpl, img, dry_run, logs_dir, f"group_{idx+1}")
+                res = post_to_facebook(page, g_url, tpl["text"], img, dry_run, logs_dir, f"group_{attempts}")
             except Exception as e:
                 res = {"ok": False, "error": str(e)}
-            results["groups"].append({"url": g_url, **res})
-            if not dry_run and idx < len(selected_groups) - 1:
-                delay = random.randint(config.get("group_delay_seconds_min", 120), config.get("group_delay_seconds_max", 300))
-                time.sleep(delay)
+            results["groups"].append({
+                "url": g_url,
+                "category": category,
+                "template_id": tpl["id"],
+                "image": img.name if img else None,
+                **res,
+            })
+            if res.get("ok"):
+                results["posted_count"] += 1
+                recent_ids = (recent_ids + [tpl["id"]])[-6:]
+                if not dry_run:
+                    today_count += 1
+                    results["today_count"] = today_count
+                if not dry_run and results["posted_count"] < target_posts:
+                    delay = random.randint(
+                        config.get("group_delay_seconds_min", 120),
+                        config.get("group_delay_seconds_max", 300),
+                    )
+                    time.sleep(delay)
 
         ctx.close()
 
     if not dry_run:
-        posted_log["group_cursor"] = (cursor + len(selected_groups)) % len(group_urls)
+        posted_log["group_cursor"] = (cursor + attempts) % len(group_urls)
+        posted_log["recent_group_template_ids"] = recent_ids
+        daily_counts[today_key] = today_count
     posted_log.setdefault("group_history", []).append({"time": datetime.now().isoformat(), **results})
     save_posted_log(log_path, posted_log)
     return results
@@ -528,11 +756,7 @@ def check_and_reply_comments(config: dict, force_dry_run: bool | None = None) ->
 
     results = {"dry_run": dry_run, "checked": 0, "processed": []}
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            str(profile_dir),
-            headless=config.get("headless", False),
-            viewport={"width": 1280, "height": 860},
-        )
+        ctx = _launch_browser_context(p, profile_dir, config, headless=config.get("headless", False))
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto("https://www.facebook.com/notifications", wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(4000)
@@ -656,7 +880,15 @@ def main():
     elif args.status:
         log = load_posted_log(Path(config["posted_log_path"]))
         videos = [p.name for p in sorted(Path(config["output_videos_dir"]).glob("*.mp4"))]
-        print(json.dumps({"posted_days": log.get("posted_days", []), "videos": videos, "history_count": len(log.get("history", []))}, ensure_ascii=False, indent=2))
+        today_key = datetime.now().strftime("%Y-%m-%d")
+        print(json.dumps({
+            "posted_days": log.get("posted_days", []),
+            "videos": videos,
+            "history_count": len(log.get("history", [])),
+            "configured_groups": len(config.get("facebook_group_urls", [])),
+            "group_today_count": int(log.get("group_daily_counts", {}).get(today_key, 0)),
+            "max_groups_per_day": int(config.get("max_groups_per_day", config.get("max_groups_per_run", 2))),
+        }, ensure_ascii=False, indent=2))
     else:
         parser.print_help()
 

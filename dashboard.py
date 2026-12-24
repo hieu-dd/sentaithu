@@ -1,35 +1,69 @@
 """Web Dashboard cục bộ (http://127.0.0.1:8765) để điều khiển toàn bộ tool bằng chuột."""
 
 import json
+import os
 import subprocess
+import sys
 import threading
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
-BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "config.json"
-VENV_PY = BASE_DIR / ".venv" / "bin" / "python"
+from settings import BASE_DIR, CONFIG_PATH, load_config
 
 LAST_TASK_OUTPUT = "Chưa có tác vụ nào được chạy trong phiên này."
 TASK_RUNNING = False
+ACTIVE_CMD_NAME = ""
+ACTIVE_PROC: subprocess.Popen | None = None
+ACTIVE_THREAD: threading.Thread | None = None
+PROC_LOCK = threading.Lock()
 
 
-def run_bg_command(cmd: list[str], label: str) -> None:
-    global LAST_TASK_OUTPUT, TASK_RUNNING
+def stop_active_task(wait_seconds: float = 8.0) -> None:
+    with PROC_LOCK:
+        proc = ACTIVE_PROC
+        thread = ACTIVE_THREAD
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=wait_seconds)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+    if thread and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=2.0)
+
+
+def run_bg_command(cmd: list[str], label: str, cmd_name: str = "") -> None:
+    global LAST_TASK_OUTPUT, TASK_RUNNING, ACTIVE_CMD_NAME, ACTIVE_PROC
     TASK_RUNNING = True
+    ACTIVE_CMD_NAME = cmd_name
     LAST_TASK_OUTPUT = f"[{label}] Đang chạy..."
     try:
-        res = subprocess.run(cmd, cwd=str(BASE_DIR), capture_output=True, text=True, timeout=600)
-        LAST_TASK_OUTPUT = f"[{label}] Hoàn tất (exit {res.returncode}):\n{res.stdout}\n{res.stderr}".strip()
+        proc = subprocess.Popen(
+            cmd, cwd=str(BASE_DIR), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+            env={**os.environ, "PYTHONUTF8": "1"},
+        )
+        with PROC_LOCK:
+            ACTIVE_PROC = proc
+        stdout, stderr = proc.communicate(timeout=600)
+        LAST_TASK_OUTPUT = f"[{label}] Hoàn tất (exit {proc.returncode}):\n{stdout}\n{stderr}".strip()
+    except subprocess.TimeoutExpired:
+        stop_active_task(2.0)
+        LAST_TASK_OUTPUT = f"[{label}] Quá thời gian 600 giây và đã dừng."
     except Exception as e:
         LAST_TASK_OUTPUT = f"[{label}] Lỗi: {e}"
     finally:
+        with PROC_LOCK:
+            ACTIVE_PROC = None
+        ACTIVE_CMD_NAME = ""
         TASK_RUNNING = False
 
 
 def render_html() -> str:
-    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    cfg = load_config()
     log_path = Path(cfg["posted_log_path"])
     posted_log = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else {"posted_days": [], "history": []}
     videos = sorted(Path(cfg["output_videos_dir"]).glob("*.mp4"))
@@ -39,7 +73,17 @@ def render_html() -> str:
     selected_set = set(cfg.get("facebook_group_urls", []))
 
     groups_text = "\n".join(cfg.get("facebook_group_urls", []))
-    status_badge = "ĐANG CHẠY..." if TASK_RUNNING else "Sẵn sàng"
+    today_key = datetime.now().strftime("%Y-%m-%d")
+    group_today = int(posted_log.get("group_daily_counts", {}).get(today_key, 0))
+    group_max_day = int(cfg.get("max_groups_per_day", cfg.get("max_groups_per_run", 2)))
+    group_total = len(cfg.get("facebook_group_urls", []))
+    status_badge = f"ĐANG CHẠY ({ACTIVE_CMD_NAME})..." if TASK_RUNNING else "Sẵn sàng"
+    refresh_meta = '<meta http-equiv="refresh" content="3" />' if TASK_RUNNING else ""
+    stop_btn_html = (
+        '<form method="POST" action="/action"><input type="hidden" name="cmd" value="stop" />'
+        '<button class="warn" type="submit">⏹ Đóng trình duyệt / Dừng tác vụ</button></form>'
+        if TASK_RUNNING else ""
+    )
 
     found_rows_html = "".join(
         f'<div style="margin:6px 0;"><label><input type="checkbox" name="selected_groups" value="{g["url"]}" '
@@ -53,6 +97,7 @@ def render_html() -> str:
 <html lang="vi">
 <head>
   <meta charset="utf-8" />
+  {refresh_meta}
   <title>Sen Tài Thu Auto-Marketing Dashboard</title>
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; background: #f4f6f5; color: #16383f; margin: 0; padding: 24px; }}
@@ -73,7 +118,7 @@ def render_html() -> str:
 <div class="wrap">
   <div class="card">
     <h1>🌿 Sen Tài Thu - Tool Tự động Marketing</h1>
-    <p>Trạng thái: <span class="pill">{status_badge}</span> &nbsp;|&nbsp; Đã đăng: <b>{len(posted_log.get('posted_days', []))}/30</b> ngày &nbsp;|&nbsp; Video đã dựng: <b>{len(videos)}</b> file &nbsp;|&nbsp; Hotline: <b>0392 222 170</b></p>
+    <p>Trạng thái: <span class="pill">{status_badge}</span> &nbsp;|&nbsp; Đã đăng: <b>{len(posted_log.get('posted_days', []))}/30</b> ngày &nbsp;|&nbsp; Hội nhóm hôm nay: <b>{group_today}/{group_max_day}</b> ({group_total} nhóm) &nbsp;|&nbsp; Video đã dựng: <b>{len(videos)}</b> file &nbsp;|&nbsp; Hotline: <b>0392 222 170</b></p>
   </div>
 
   <div class="card">
@@ -81,11 +126,12 @@ def render_html() -> str:
     <div class="grid">
       <form method="POST" action="/action"><input type="hidden" name="cmd" value="make_videos" /><button type="submit">🎬 Dựng Video ngắn (9:16)</button></form>
       <form method="POST" action="/action"><input type="hidden" name="cmd" value="login" /><button class="sec" type="submit">🔐 Mở trình duyệt Đăng nhập</button></form>
-      <form method="POST" action="/action"><input type="hidden" name="cmd" value="dry_run" /><button class="sec" type="submit">🧪 Chạy thử (Dry-Run)</button></form>
-      <form method="POST" action="/action"><input type="hidden" name="cmd" value="post_live" /><button class="warn" type="submit">🚀 Đăng bài tiếp theo NGAY</button></form>
-      <form method="POST" action="/action"><input type="hidden" name="cmd" value="post_groups" /><button type="submit">👥 Rải bài Hội nhóm FB</button></form>
+      <form method="POST" action="/action"><input type="hidden" name="cmd" value="dry_run" /><button class="sec" type="submit">🧪 Chạy thử CSV (Dry-Run)</button></form>
+      <form method="POST" action="/action"><input type="hidden" name="cmd" value="post_live" /><button class="warn" type="submit">🚀 Đăng bài CSV NGAY (Page/Threads)</button></form>
+      <form method="POST" action="/action"><input type="hidden" name="cmd" value="post_groups" /><button type="submit">👥 Rải bài Hội nhóm FB (2 nhóm/ngày)</button></form>
       <form method="POST" action="/action"><input type="hidden" name="cmd" value="find_groups" /><button class="sec" type="submit">🔍 Tìm Hội nhóm Facebook</button></form>
-      <form method="POST" action="/action"><input type="hidden" name="cmd" value="install_timer" /><button class="sec" type="submit">⏰ Bật tự động 11:30 & 19:30</button></form>
+      <form method="POST" action="/action"><input type="hidden" name="cmd" value="install_timer" /><button class="sec" type="submit">⏰ Cài lịch tự động</button></form>
+      {stop_btn_html}
     </div>
   </div>
 
@@ -134,7 +180,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/logs/"):
             fname = Path(self.path).name
-            fpath = BASE_DIR / "logs" / fname
+            fpath = Path(load_config()["logs_dir"]) / fname
             if fpath.exists() and fpath.suffix.lower() == ".png":
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
@@ -172,20 +218,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
             cfg["facebook_group_urls"] = selected
             CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        elif self.path == "/action" and not TASK_RUNNING:
+        elif self.path == "/action":
+            global LAST_TASK_OUTPUT
             cmd_name = form.get("cmd", [""])[0]
-            mapping = {
-                "make_videos": ([str(VENV_PY), str(BASE_DIR / "video_maker.py")], "Dựng Video"),
-                "login": ([str(VENV_PY), str(BASE_DIR / "social_bot.py"), "--login"], "Đăng nhập Trình duyệt"),
-                "dry_run": ([str(VENV_PY), str(BASE_DIR / "social_bot.py"), "--post-next", "--dry-run"], "Chạy thử Dry-Run"),
-                "post_live": ([str(VENV_PY), str(BASE_DIR / "social_bot.py"), "--post-next", "--live"], "Đăng bài Live"),
-                "post_groups": ([str(VENV_PY), str(BASE_DIR / "social_bot.py"), "--post-groups"], "Rải bài Hội nhóm"),
-                "find_groups": ([str(VENV_PY), str(BASE_DIR / "social_bot.py"), "--find-groups"], "Tìm Hội nhóm FB"),
-                "install_timer": (["bash", str(BASE_DIR / "install_autostart.sh")], "Cài đặt Lịch tự động"),
-            }
-            if cmd_name in mapping:
-                cmd, label = mapping[cmd_name]
-                threading.Thread(target=run_bg_command, args=(cmd, label), daemon=True).start()
+            if cmd_name == "stop":
+                stop_active_task()
+                LAST_TASK_OUTPUT = "Đã đóng trình duyệt / dừng tác vụ đang chạy."
+            else:
+                if TASK_RUNNING and ACTIVE_CMD_NAME == "login" and cmd_name != "login":
+                    stop_active_task()
+                if TASK_RUNNING:
+                    LAST_TASK_OUTPUT = (
+                        f"Đang chạy tác vụ [{ACTIVE_CMD_NAME}]. "
+                        "Hãy chờ xong hoặc bấm 'Đóng trình duyệt / Dừng tác vụ' trước khi chạy tác vụ khác."
+                    )
+                else:
+                    mapping = {
+                        "make_videos": ([sys.executable, str(BASE_DIR / "video_maker.py")], "Dựng Video"),
+                        "login": ([sys.executable, str(BASE_DIR / "social_bot.py"), "--login"], "Đăng nhập Trình duyệt"),
+                        "dry_run": ([sys.executable, str(BASE_DIR / "social_bot.py"), "--post-next", "--dry-run"], "Chạy thử Dry-Run"),
+                        "post_live": ([sys.executable, str(BASE_DIR / "social_bot.py"), "--post-next", "--live"], "Đăng bài Live"),
+                        "post_groups": ([sys.executable, str(BASE_DIR / "social_bot.py"), "--post-groups"], "Rải bài Hội nhóm"),
+                        "find_groups": ([sys.executable, str(BASE_DIR / "social_bot.py"), "--find-groups"], "Tìm Hội nhóm FB"),
+                        "install_timer": ([sys.executable, str(BASE_DIR / "install_autostart.py")], "Cài đặt Lịch tự động"),
+                    }
+                    if cmd_name in mapping:
+                        cmd, label = mapping[cmd_name]
+                        global ACTIVE_THREAD
+                        t = threading.Thread(target=run_bg_command, args=(cmd, label, cmd_name), daemon=True)
+                        with PROC_LOCK:
+                            ACTIVE_THREAD = t
+                        t.start()
 
         self.send_response(303)
         self.send_header("Location", "/")

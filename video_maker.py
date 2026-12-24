@@ -1,14 +1,12 @@
 """Tự động dựng video ngắn dọc 9:16 (1080x1920) từ ảnh bảng giá & ảnh thực tế bằng Pillow + FFmpeg."""
 
-import json
 import os
 import subprocess
 import tempfile
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
-BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "config.json"
+from settings import load_config
 
 VIDEO_PRESETS = [
     {
@@ -33,8 +31,11 @@ VIDEO_PRESETS = [
 
 
 def find_unicode_font() -> str | None:
-    """Tìm font hỗ trợ tiếng Việt có sẵn trên hệ thống Linux."""
+    """Tìm font hỗ trợ tiếng Việt có sẵn trên hệ thống."""
     candidates = [
+        str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "arialbd.ttf"),
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/Library/Fonts/Arial Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
@@ -117,9 +118,11 @@ def build_video_from_frames(frames: list[Path], out_mp4: Path, duration_per_fram
         concat_file = Path(tmpdir) / "concat.txt"
         lines = []
         for f in frames:
-            lines.append(f"file '{f.as_posix()}'")
+            filename = f.as_posix().replace("'", "'\\''")
+            lines.append(f"file '{filename}'")
             lines.append(f"duration {duration_per_frame}")
-        lines.append(f"file '{frames[-1].as_posix()}'")
+        last_filename = frames[-1].as_posix().replace("'", "'\\''")
+        lines.append(f"file '{last_filename}'")
         concat_file.write_text("\n".join(lines), encoding="utf-8")
 
         cmd = [
@@ -138,7 +141,7 @@ def build_video_from_frames(frames: list[Path], out_mp4: Path, duration_per_fram
 
 
 def generate_all_videos() -> list[str]:
-    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    config = load_config()
     assets_dir = Path(config["assets_dir"])
     out_dir = Path(config["output_videos_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
